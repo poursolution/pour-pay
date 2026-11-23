@@ -8798,11 +8798,40 @@ var LN = (function () {
     Object.keys(m.byPerson).forEach(function (k) { if (!m.maxPerson || m.byPerson[k].amt > m.maxPerson.amt) m.maxPerson = { name: k, amt: m.byPerson[k].amt, cnt: m.byPerson[k].cnt }; });
     return m;
   }
+  // 현장 노무비 미입금 잔액·종료 여부 (2026-11-23: 현장당 한도 = 총 노무비 중 아직 입금받지 않은 금액, 잔금까지 입금된 현장은 제외)
+  function siteKey(x) { return String(x || '').replace(/\s+/g, ''); }
+  function siteByName(name) { var k = siteKey(name); if (!k) return null; return (data.sites || []).filter(function (s) { return s && siteKey(s.name) === k; })[0] || null; }
+  function siteLabor(site) {
+    if (!site) return null;
+    var total = (site.constructions || []).reduce(function (a, c) { return a + (Number(c.cost) || 0); }, 0) + (Number(site.extraLabor) || 0);
+    var pays = site.laborPays || [], paid = pays.filter(function (p) { return p && p.paidDate; }).reduce(function (a, p) { return a + (Number(p.amount) || 0); }, 0);
+    var ended = pays.some(function (p) { return p && p.type === 'balance' && p.paidDate; });
+    return { total: total, paid: paid, unpaid: Math.max(0, total - paid), ended: ended };
+  }
+  // 2026-11-23: 한도 = 소장님 본인 담당 노무비(담당 소장님 편집 입력분) − 본인 대금 입금액 − 이 현장 본인 차용 잔액
+  function mgrLabor(site, mgrId) {
+    if (!site || !mgrId) return null;
+    var sm = (data.siteManagers || []).filter(function (x) { return x && x.siteId === site.id && x.mgrId === mgrId; })[0]; if (!sm) return null;
+    var cons = sm.constructions || [], total = cons.reduce(function (a, c) { return a + (Number(c.cost) || 0); }, 0);
+    var pays = (site.laborPays || []).filter(function (p) { return p && p.mgrId === mgrId; });
+    var paid = pays.filter(function (p) { return p.paidDate; }).reduce(function (a, p) { return a + (Number(p.amount) || 0); }, 0);
+    var ended = pays.some(function (p) { return p.type === 'balance' && p.paidDate; });
+    return { total: total, paid: paid, unpaid: Math.max(0, total - paid), ended: ended, assigned: cons.length > 0 };
+  }
+  function mgrIdOf(name) { var ms = mgrsByName(name); return ms.length === 1 ? ms[0].id : ''; }
+  function siteRoom(name, excludeId, mgrId) {
+    var st0 = siteByName(name); if (!st0) return null;
+    var lb = mgrLabor(st0, mgrId), basis = 'mgr';
+    if (!lb) { lb = siteLabor(st0); basis = 'site'; }
+    var bal = list().filter(function (l) { return l.id !== excludeId && l.balance > 0 && siteKey(l.sourceSite) === siteKey(name) && (basis === 'site' || isMine(l, { id: mgrId })); }).reduce(function (a, l) { return a + l.balance; }, 0);
+    var assigned = lb.assigned !== false;
+    return { unpaid: lb.unpaid, total: lb.total, paid: lb.paid, ended: lb.ended, bal: bal, basis: basis, assigned: assigned, room: (lb.ended || !assigned) ? 0 : Math.max(0, lb.unpaid - bal) };
+  }
   function budget(excludeId) {
     var t = today(), y = t.slice(0, 4), q = quarterOf(t), b = { year: 0, quarter: 0, concurrent: 0, legacyBal: 0 };
     list().forEach(function (l) {
       if (l.id === excludeId) return;
-      if (l.legacy) { b.legacyBal += l.balance; return; }
+      // 2026-11-23: 시행 전 기존 건도 포함 (올해 전체)
       if ((l.loanDate || '').slice(0, 4) === y) b.year += l.amount;
       if (l.loanDate && quarterOf(l.loanDate) === q) b.quarter += l.amount;
       b.concurrent += l.balance;
@@ -8816,8 +8845,8 @@ var LN = (function () {
     D30:  { label: '상환 30일 전 · 기성 수령일 확인', desc: '상환 재원 현장의 기성 수령 예정일 확인 요청' },
     D10:  { label: '상환 10일 전 안내', desc: '상환 예정일·상환금액 안내' },
     GIS:  { label: '기성금 수령 확인 · 즉시 상환 안내', desc: '기성 수령 확인 시 상환일 전이라도 상환 안내' },
-    DUE:  { label: '상환일 미입금 독촉', desc: '독촉 및 기한이익 상실 예고 (본부 동시 통보)' },
-    LATE: { label: '연체 확정 · 기한이익 상실 통지', desc: '상환일 7일 경과 — 기한이익 상실 통지 → 내용증명 → 지급명령' }
+    DUE:  { label: '상환일 미입금 독촉', desc: '독촉 및 연체 시 조치(신규 신청 정지·기성금 공제) 예고 (본부 동시 통보)' },
+    LATE: { label: '연체 확정 통지', desc: '상환일 7일 경과 — 신규 신청 정지 + 미상환 금액 기성금(노무비 대금)에서 공제' }
   };
   function alarmDone(l, type) {
     return l.alarms.some(function (a) { return a.type === type && (type === 'D0' || type === 'GIS' || a.due === l.dueDate); });
@@ -8855,8 +8884,8 @@ var LN = (function () {
       case 'D30': return head + '대여금 상환일자(' + due + ')가 30일 남았습니다.\n상환 재원 현장(' + (l.sourceSite || '') + ')의 기성금 수령 예정일을 알려주시면 감사하겠습니다.\n\n· 상환금액: ' + amt;
       case 'D10': return head + '대여금 상환일자가 10일 남아 안내드립니다.\n\n· 상환일자: ' + due + '\n· 상환금액: ' + amt + '\n· 상환계좌: ' + acc + '\n\n감사합니다.';
       case 'GIS': return head + '상환 재원 현장(' + (l.sourceSite || '') + ')의 기성금 수령이 확인되어 안내드립니다.\n대여금 ' + amt + '을 아래 계좌로 상환 부탁드립니다.\n\n· 상환계좌: ' + acc + '\n· 상환일자: ' + due;
-      case 'DUE': return head + '오늘(' + due + ')은 대여금 상환일자이나 입금이 확인되지 않았습니다.\n\n· 미상환금액: ' + amt + '\n· 상환계좌: ' + acc + '\n\n상환일자로부터 ' + S().overdueDays + '일이 지나면 연체로 확정되어 차용증서 제4조에 따라 기한의 이익이 상실될 수 있습니다. 빠른 상환 부탁드립니다.';
-      case 'LATE': return head + '대여금 ' + amt + '이 상환일자(' + due + ')로부터 ' + S().overdueDays + '일 이상 미상환되어 연체로 확정되었습니다.\n차용증서 제4조에 따라 기한의 이익 상실을 통지드리며, 잔액 전액의 즉시 상환을 요청드립니다.\n\n· 상환계좌: ' + acc;
+      case 'DUE': return head + '오늘(' + due + ')은 대여금 상환일자이나 입금이 확인되지 않았습니다.\n\n· 미상환금액: ' + amt + '\n· 상환계좌: ' + acc + '\n\n상환일자로부터 ' + S().overdueDays + '일이 지나면 연체로 확정되어 신규 차용 신청이 정지되고, 미상환 금액은 기성금(노무비 대금)에서 공제됩니다. 빠른 상환 부탁드립니다.';
+      case 'LATE': return head + '대여금 ' + amt + '이 상환일자(' + due + ')로부터 ' + S().overdueDays + '일 이상 미상환되어 연체로 확정되었습니다.\n제도 기준에 따라 신규 차용 신청이 정지되며, 미상환 금액은 기성금(노무비 대금)에서 공제됩니다.\n\n· 상환계좌: ' + acc;
     }
     return '';
   }
@@ -9129,9 +9158,9 @@ var LN = (function () {
       + mini('연장률', pct(m.extCnt, m.count), '<b>기한을 미룬 비율</b><br>' + m.extCnt + '건 ÷ ' + m.count + '건<br>금액: ' + won(m.extAmt) + ' ÷ ' + won(m.total))
       + mini('1인 최대', m.maxPerson ? man(m.maxPerson.amt) : '-', '<b>한 사람에게 빌려준 합계 중 최대</b>' + (m.maxPerson ? '<br>' + nm(m.maxPerson.name) + ' ' + m.maxPerson.cnt + '건' : ''))
       + '</div></div>'
-      + '<div class="card"><div class="card-header"><span class="card-title">예산 사용</span><span class="ln-note">' + fmtD(S().startDate) + ' 이후 새로 빌려준 건부터 계산</span></div>'
+      + '<div class="card"><div class="card-header"><span class="card-title">예산 사용</span><span class="ln-note">' + today().slice(0, 4) + '년 전체 차용 건 기준</span></div>'
       + bmini('올해', b.year, S().annualBudget) + bmini('이번 분기', b.quarter, S().quarterBudget) + bmini('동시 잔액', b.concurrent, S().concurrentCap)
-      + '<div class="ln-note" style="margin-top:6px;">시행 전 기존 건 잔액 ' + won(b.legacyBal) + '은 예산에서 뺍니다.</div></div></div>';
+      + '<div class="ln-note" style="margin-top:6px;">' + today().slice(0, 4) + '년 1월 1일 이후 빌려준 건을 모두 포함합니다.</div></div></div>';
     h += legend();
     return h;
   }
@@ -9218,7 +9247,7 @@ var LN = (function () {
     h += td.due.length ? td.due.map(function (x) { return item(x, x.a.type === 'DUE' || x.a.type === 'LATE'); }).join('') : '<div class="ln-empty" style="padding:14px;">처리할 알림이 없습니다.</div>';
     h += '</div><div class="card"><div class="card-header"><span class="card-title">14일 내 예정 (' + td.soon.length + ')</span></div>';
     h += td.soon.length ? td.soon.map(function (x) { return item(x, false); }).join('') : '<div class="ln-empty" style="padding:14px;">예정된 알림이 없습니다.</div>';
-    h += '</div><div class="card ln-note"><b>알림 순서 (Ⅳ.3)</b> 집행 당일 안내 → 상환 30일 전 기성 수령일 확인 → 10일 전 안내 → (기성 수령 확인 시 즉시 상환 안내) → 상환일 미입금 독촉 → 7일 경과 연체 확정·기한이익 상실 통지<br>'
+    h += '</div><div class="card ln-note"><b>알림 순서 (Ⅳ.3)</b> 집행 당일 안내 → 상환 30일 전 기성 수령일 확인 → 10일 전 안내 → (기성 수령 확인 시 즉시 상환 안내) → 상환일 미입금 독촉 → 7일 경과 연체 확정 통지(신규 신청 정지·기성금 공제)<br>'
       + '발송 채널은 개인 문자·알림톡만 사용합니다 (현장공유방 등 단체방 사용 금지). 2단계(12.01) 자동 발송 전까지는 문구를 복사해 직접 보내고 기록을 남깁니다.</div>';
     return h;
   }
@@ -9252,17 +9281,17 @@ var LN = (function () {
     var s = S();
     return [
       ['목적·성격', '시공 현장의 중단 없는 운영에 필요한 자금 대여. 무이자 금전 대여이며 해당 현장의 기성금을 상환 재원으로 특정해 관리 (채권양도 등 법적 담보권은 설정하지 않음)'],
-      ['대상 현장', '(a) 계약 체결 및 착공 완료 (b) 상환 재원 현장의 미수 또는 잔여 기성 예정액 확인 가능 (c) 해당 시공사 기성 지급 지연 이력 없음 (d) 상환 재원 현장에 미상환 건이 없을 것'],
+      ['대상 현장', '(a) 계약 체결 및 착공 완료 (b) 상환 재원 현장의 미수 또는 잔여 기성 예정액 확인 가능 (c) 해당 시공사 기성 지급 지연 이력 없음 (d) 상환 재원 현장에 미상환 건이 있으면 합계가 한도 이내일 것 (e) 종료된 현장(노무비 잔금까지 입금 완료)은 제외'],
       ['대상자', '계약 현장 소장으로서 상환 재원 현장 한도에 여유가 있고 연체 중이 아닌 자. 개인 신용 심사 없음, 등급 차등 없음'],
-      ['현장당 한도', '<b>' + won(s.perSiteLimit) + '</b>와 상환 재원 현장의 미수·잔여 기성 예정액 중 낮은 금액. 동일 현장 복수 건 합계도 한도 이내. 상환분은 즉시 복원, 인당 총액·연간 횟수 제한 없음'],
+      ['현장당 한도', '<b>상환 재원 현장에서 소장님 본인 담당 노무비 중 아직 입금받지 않은 금액(담당 노무비 미입금 잔액)</b> 이내. 동일 현장 복수 건 합계도 한도 이내. 상환분은 즉시 복원, 인당 총액·연간 횟수 제한 없음'],
       ['상환일자', '차용일로부터 <b>' + s.termDays + '일</b>이 되는 날과 상환 재원 현장 기성금 수령 예정일 중 빠른 날. 상환일자에 전액 상환 (분할은 사전 협의 + 변경합의서)'],
       ['예산 통제', '연간 <b>' + won(s.annualBudget) + '</b> / 분기 <b>' + won(s.quarterBudget) + '</b> / 동시 미상환 잔액 <b>' + won(s.concurrentCap) + '</b>. 상한 도달 시 신규 집행 정지, 대기 등록 (분기 미이용자 우선 → 접수순)'],
       ['연장', '횟수 제한 없음. 단, 신청 시점에 상환 재원 현장의 미수·잔여 기성 예정액이 차용 잔액 이상일 때만 승인. 상환일 <b>' + s.extendNoticeDays + '일 전</b>까지 접수, 변경합의서 쌍방 전자서명으로만 효력. 연장은 대표이사 결재'],
       ['결재', '한도 이내 신규 건: 수석매니저 전결 (집행 전 대표이사 사전 보고 — 보류 의견 시 집행 안 함). 한도 초과·연장: 대표이사 결재'],
       ['대표 보고 항목', '현장명 · 시공사명 · 공사 진행 · 요청자 · 금액 · 용도 · 상환 재원 현장 · 회수 계획 · 입금 희망일'],
       ['이용자 의무', '① 기일 내 상환 ② 차용증서 전자서명 ③ 주소·연락처·계좌 변경 즉시 통지 ④ 자금 용도 신고 ⑤ 현장 이탈·계약 해지 시 즉시 상환 ⑥ 타 현장 이용 현황 신고'],
-      ['불이행 시', '연체 시 담당 전 현장 신규 신청 정지. 상환일 <b>' + s.overdueDays + '일</b> 경과 시 연체 확정 → 기한이익 상실 통지 → 독촉(내용증명) → 지급명령 → 확정 → 강제집행'],
-      ['기존 건', '현 조건 유지. 연장 신청 시 기성 담보 요건 적용·개정 차용증서 재작성. 사전알람 소급 적용. 기존 미상환 잔액은 동시 잔액 상한 산정에서 제외'],
+      ['불이행 시', '상환일 <b>' + s.overdueDays + '일</b> 경과 시 연체 확정. 연체 시 담당 전 현장 신규 신청 정지 + 미상환 금액은 기성금(노무비 대금)에서 공제'],
+      ['기존 건', '현 조건 유지. 연장 신청 시 기성 담보 요건 적용·개정 차용증서 재작성. 사전알람 소급 적용. 예산(연간·분기·동시 잔액)은 2026년 전체 차용 건을 포함해 계산'],
       ['상환 계좌', esc(s.repayAccount)]
     ];
   }
@@ -9299,7 +9328,7 @@ var LN = (function () {
       + fg('상환 재원 현장 *', inp('lnSourceSite', l.sourceSite, 'list="lnSiteList" autocomplete="off" oninput="LN.recheck()"'), '사용 현장과 다를 수 있음 (준공 현장 미수 → 신규 현장 운영자금)') + '</div>'
       + '<div class="grid-2">'
       + fg('대여금액 *', money('lnAmount', l.amount))
-      + fg('상환 재원 현장 미수·잔여 기성 예정액', money('lnSourceRemain', l.sourceRemain), '한도 = ' + man(S().perSiteLimit) + '과 이 금액 중 낮은 금액') + '</div>'
+      + fg('상환 재원 현장 미수·잔여 기성 예정액', money('lnSourceRemain', l.sourceRemain), '현장당 한도는 소장님 담당 노무비 미입금 잔액으로 자동 계산합니다 (현장을 못 찾을 때만 이 금액 사용)') + '</div>'
       + '<div class="grid-3">'
       + fg('대여일(집행일) *', inp('lnLoanDate', l.loanDate, 'type="date" onchange="LN.autoDue();LN.recheck()"'))
       + fg('기성금 수령 예정일', inp('lnGisungDate', l.gisungDate, 'type="date" onchange="LN.autoDue()"'))
@@ -9358,12 +9387,20 @@ var LN = (function () {
     out.push(blocked ? ['no', '차용자 연체·미입금 ' + late.length + '건 — 상환 완료 시까지 신규 신청 정지 (Ⅲ.6)'] : ['ok', '차용자 연체 없음']);
     var srcOpen = ls.filter(function (l) { return f.sourceSite && l.sourceSite === f.sourceSite && l.balance > 0; });
     var srcBal = srcOpen.reduce(function (a, l) { return a + l.balance; }, 0);
-    var limit = f.sourceRemain > 0 ? Math.min(s.perSiteLimit, f.sourceRemain) : s.perSiteLimit;
-    var room = Math.max(0, limit - srcBal), overLimit = f.amount > room;
-    if (!f.sourceRemain) out.push(['wa', '상환 재원 현장의 미수·잔여 기성 예정액 미입력 — 확인 필요 (요건 b)']);
+    var sr = siteRoom(f.sourceSite, _editId, mgrIdOf(f.borrower)), limit, room, overLimit;
+    if (sr) {
+      limit = sr.unpaid; srcBal = sr.bal; room = sr.room; overLimit = f.amount > room;
+      if (sr.ended) out.push(['no', '종료된 현장 — 노무비 잔금까지 입금 완료되어 대상 현장에서 제외']);
+      if (!sr.assigned) out.push(['no', '담당 소장님 편집에 담당 공종이 입력되지 않아 한도 0원 — 담당 공종을 먼저 입력하세요']);
+      out.push(sr.basis === 'mgr' ? ['ok', '소장님 담당 노무비 ' + won(sr.total) + ' − 입금 ' + won(sr.paid) + ' = 미입금 잔액 ' + won(sr.unpaid)]
+        : ['wa', '차용자가 이 현장 담당 소장님으로 확인되지 않아 현장 전체 노무비로 계산 — ' + won(sr.total) + ' − 입금 ' + won(sr.paid) + ' = ' + won(sr.unpaid)]);
+    } else {
+      limit = f.sourceRemain || 0; room = Math.max(0, limit - srcBal); overLimit = f.amount > room;
+      out.push(['wa', '상환 재원 현장을 현장 목록에서 찾지 못함 — 현장명 확인 (입력한 미수·잔여 기성 예정액으로 계산)']);
+    }
     out.push(overLimit ? ['no', '현장당 한도 초과 — 한도 ' + won(limit) + ' − 기존 잔액 ' + won(srcBal) + ' = 가능 ' + won(room) + ' → 대표이사 결재']
                        : ['ok', '현장당 한도 이내 — 한도 ' + won(limit) + ', 기존 잔액 ' + won(srcBal) + ', 가능 ' + won(room)]);
-    if (srcOpen.length) out.push(['wa', '상환 재원 현장에 미상환 ' + srcOpen.length + '건 있음 — 대상 요건 (d) 확인']);
+    if (srcOpen.length) out.push(['wa', '상환 재원 현장에 미상환 ' + srcOpen.length + '건 있음 — 합계가 한도 이내인지 위 계산에 포함됨 (요건 d)']);
     var b = budget(_editId), t = today(), overBudget = false;
     var sameQ = f.loanDate && quarterOf(f.loanDate) === quarterOf(t), sameY = f.loanDate && f.loanDate.slice(0, 4) === t.slice(0, 4);
     if (sameQ && b.quarter + f.amount > s.quarterBudget) { overBudget = true; out.push(['no', '분기 예산 초과 — 사용 ' + won(b.quarter) + ' + ' + won(f.amount) + ' > ' + won(s.quarterBudget)]); }
@@ -9579,7 +9616,7 @@ var LN = (function () {
   function openSettings() {
     var s = S();
     var b = '<div class="ln-alert">도입방안 수치가 바뀔 때만 변경하세요. 변경 내용은 모든 관리자 화면에 바로 반영됩니다.</div><div class="grid-2">'
-      + fg('제도 시행일', inp('lnSStart', s.startDate, 'type="date"')) + fg('현장당 한도', inp('lnSLimit', s.perSiteLimit.toLocaleString(), 'oninput="formatCurrency(this)"'))
+      + fg('제도 시행일', inp('lnSStart', s.startDate, 'type="date"'))
       + fg('연간 총 집행액', inp('lnSYear', s.annualBudget.toLocaleString(), 'oninput="formatCurrency(this)"')) + fg('분기 집행액', inp('lnSQ', s.quarterBudget.toLocaleString(), 'oninput="formatCurrency(this)"'))
       + fg('동시 미상환 잔액 상한', inp('lnSCap', s.concurrentCap.toLocaleString(), 'oninput="formatCurrency(this)"')) + fg('대여기간(일)', inp('lnSTerm', s.termDays, 'type="number"'))
       + fg('연체 확정(상환일 후 일수)', inp('lnSOver', s.overdueDays, 'type="number"')) + fg('연장 신청 기한(상환일 전 일수)', inp('lnSExt', s.extendNoticeDays, 'type="number"'))
@@ -9588,7 +9625,7 @@ var LN = (function () {
   }
   function putSettings(o) { st.settings = Object.assign({}, DEFAULTS, o); render(); return ref('settings').set(clean(o)).then(function () { msg('기준값을 저장했습니다'); closeModal(); }).catch(fail); }
   function submitSettings() {
-    putSettings({ startDate: val('lnSStart') || DEFAULTS.startDate, perSiteLimit: num(val('lnSLimit')), annualBudget: num(val('lnSYear')), quarterBudget: num(val('lnSQ')),
+    putSettings({ startDate: val('lnSStart') || DEFAULTS.startDate, perSiteLimit: S().perSiteLimit, annualBudget: num(val('lnSYear')), quarterBudget: num(val('lnSQ')),
       concurrentCap: num(val('lnSCap')), termDays: num(val('lnSTerm')) || 90, overdueDays: num(val('lnSOver')) || 7, extendNoticeDays: num(val('lnSExt')) || 3, repayAccount: val('lnSAcc') });
   }
   function resetSettings() { if (confirm('도입방안(수정 17차) 기본값으로 되돌릴까요?')) putSettings(Object.assign({}, DEFAULTS)); }
@@ -10096,7 +10133,7 @@ var LN = (function () {
   function mySites(u) {
     try {
       var ids = {}; (data.siteManagers || []).forEach(function (sm) { if (sm && sm.mgrId === u.id) ids[sm.siteId] = 1; });
-      return (data.sites || []).filter(function (s) { return s && ids[s.id]; }).sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
+      return (data.sites || []).filter(function (s) { return s && ids[s.id] && !(siteRoom(s.name, null, u.id) || {}).ended; }).sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
     } catch (e) { return []; }
   }
 
@@ -10195,6 +10232,10 @@ var LN = (function () {
       status: '대기', createdAt: new Date().toISOString() };
     if (!r.siteName) { msg('현장을 선택하세요'); return; }
     if (!r.amount) { msg('요청 금액을 입력하세요'); return; }
+    var rr = siteRoom(r.siteName, null, u.id);
+    if (rr && rr.ended) { msg('종료된 현장은 신청할 수 없습니다'); return; }
+    if (rr && !rr.assigned) { msg('담당 공종이 아직 입력되지 않아 신청할 수 없습니다. 관리자에게 문의해 주세요'); return; }
+    if (rr && r.amount > rr.room) { msg('이 현장은 ' + won(rr.room) + '까지 신청할 수 있습니다 (담당 노무비 미입금 잔액 기준)'); return; }
     if (!validDate(r.wishDate)) { msg('입금 희망일을 선택하세요'); return; }
     if (r.wishDate < wishMin()) { msg('입금 희망일은 ' + fmtDW(wishMin()) + '부터 선택할 수 있습니다'); return; }
     if (!isBizDay(r.wishDate)) { msg('주말과 공휴일은 입금 희망일로 고를 수 없습니다'); return; }
@@ -10232,6 +10273,7 @@ var LN = (function () {
         + cell('요청 금액', '<span style="font-size:16px;">' + won(r.amount) + '</span>') + cell('입금 희망일', esc(fmtDW(r.wishDate) || '-'))
         + cell('요청 사유', esc(r.reason || '-')) + cell('상환 계획 · 계좌', esc(r.plan || '-') + '<br>' + esc(r.account || '-'))
         + '</div>'
+        + (function () { var rr = siteRoom(r.siteName, null, r.mgrId); return rr ? '<div style="margin:10px 0 0;font-size:12px;color:var(--text-light);">' + (rr.basis === 'mgr' ? '담당 노무비' : '현장 노무비') + ' 미입금 잔액 <b style="color:var(--text);">' + won(rr.unpaid) + '</b> − 이 현장 차용 잔액 ' + won(rr.bal) + ' = 신청 가능 <b style="color:' + (r.amount > rr.room ? 'var(--danger)' : 'var(--text)') + ';">' + won(rr.room) + '</b>' + (rr.ended ? ' · <b style="color:var(--danger);">종료된 현장</b>' : '') + (!rr.assigned ? ' · <b style="color:var(--danger);">담당 공종 미입력</b>' : '') + '</div>' : ''; })()
         + '<div style="margin:10px 0;font-size:12px;color:var(--text-light);">이 소장님 남은 차용금 <b style="color:var(--text);">' + won(bal) + '</b> · 상환일 지난 건 <b style="color:' + (late ? 'var(--danger)' : 'var(--text)') + ';">' + late + '건</b></div>'
         + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
         + '<button class="btn btn-primary btn-sm" onclick="LN.reqReport(\'' + esc(r.id) + '\')">잔디 보고문 만들기</button>'
