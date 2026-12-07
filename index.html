@@ -3161,6 +3161,7 @@ function renderSites() {
                 <label style="display:flex; align-items:center; gap:4px; font-size:11px; cursor:pointer; background:#fef9c3; padding:4px 8px; border-radius:5px;">
                     <input type="checkbox" id="showNoEndDate" onchange="filterSites()"> 준공일 미입력만
                 </label>
+                ${window.PB ? PB.badge() : ''}
             </div>
             
             <div id="siteListInner" style="min-height:300px;">
@@ -3626,10 +3627,10 @@ function renderSiteInfoTab(s, assigns) {
                 ${s.siteManagerName ? `<div style="padding:8px; background:#f8fafc; border-radius:5px;"><div style="font-size:10px; color:var(--text-light);">현장 담당자</div><div style="font-weight:600; font-size:12px;">${s.siteManagerName}</div></div>` : ''}
                 <div style="padding:8px; background:#f8fafc; border-radius:5px;">
                     <div style="font-size:10px; color:var(--text-light);">공정률</div>
-                    <div style="display:flex; align-items:center; gap:4px;">
+                    ${window.PB && PB.linked(s) ? PB.cell(s) : `<div style="display:flex; align-items:center; gap:4px;">
                         <input type="number" value="${s.progress || 0}" min="0" max="100" style="width:50px; padding:3px; border:1px solid var(--border); border-radius:3px; font-size:12px;" onchange="updateProgress('${s.id}', this.value)" ${currentUser && currentUser.role !== 'admin' ? 'disabled title="관리자만 수정할 수 있습니다"' : ''}>
                         <span style="font-weight:700; color:var(--accent); font-size:12px;">%</span>
-                    </div>
+                    </div>${window.PB ? PB.note(s) : ''}`}
                 </div>
             </div>
             
@@ -4330,6 +4331,7 @@ function updatePayField(siteId, cat, pt, field, value) {
 function updateProgress(siteId, value) {
     const site = data.sites.find(s => s.id === siteId);
     if (!site) return;
+    if (window.PB && PB.linked(site)) { toast('현장관리 대시보드와 연동된 현장입니다 — 공정률은 현장관리에서 고쳐 주세요'); renderAll(); return; }
     site.progress = parseInt(value) || 0;
     saveData(); // 백그라운드 저장
     toast('공정률 저장');
@@ -5073,6 +5075,9 @@ async function saveSite() {
         const existing = data.sites.find(s => s.id === editingId);
         if (existing) {
             siteData.progress = existing.progress;
+            siteData.progressAt = existing.progressAt;
+            siteData.progressSrc = existing.progressSrc;
+            siteData.pbId = existing.pbId;
             siteData.startDocDate = existing.startDocDate;
             siteData.contractReqDate = existing.contractReqDate;
             siteData.contractResDate = existing.contractResDate;
@@ -10386,5 +10391,147 @@ var LN = (function () {
 </script>
 <!-- ═══════════ [추가 끝] 현장운영자금 대여 관리 ═══════════ -->
 
+<script>
+/* ── 현장관리 대시보드(pourservice.github.io/pour) 공정률 연동 (2026-12-07) ──
+   · 현장관리 보드의 공유 저장소(Supabase, 공개 키 · 읽기 함수 pour_changes)에서 현장별 공정률을 받아
+     data.sites[].progress 에 반영. 연결된 현장은 이 사이트에서 공정률을 직접 고치지 않음(현장관리 값만 사용).
+   · 짝 맞추기: site.pbId(수동 연결)가 있으면 그것, 없으면 현장명 자동 매칭(띄어쓰기·'아파트'·괄호 무시).
+     site.pbId === '-' 이면 '연동 안 함'.
+   · 저장(Firebase)은 관리자 로그인 화면에서만 함. 다른 화면은 화면에만 반영. */
+var PB = (function () {
+  var SB = { url: 'https://qwxmkxweyuydtznkdrua.supabase.co', key: 'sb_publishable_vF8mJRtC41z__iPqZyvxlA_6C2vUNNt' };
+  var KEY = 'pp.pb.cache.v1', EVERY = 3 * 60 * 1000;
+  var cache = load(), busy = false, err = '', timer = null;
+  function load() { try { var c = JSON.parse(localStorage.getItem(KEY) || 'null'); if (c && c.sites) return c; } catch (e) {} return { seq: 0, sites: {} }; }
+  function keep() { try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) {} }
+  function h(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function norm(s) { return String(s || '').replace(/\s+/g, '').replace(/아파트/g, '').replace(/[()（）\[\]·.,\-_]/g, '').toLowerCase(); }
+  function isAdmin() { return typeof currentUser !== 'undefined' && currentUser && currentUser.role === 'admin'; }
+  function ready() { return typeof dataLoaded !== 'undefined' && dataLoaded && typeof data !== 'undefined' && data && Array.isArray(data.sites); }
+  function num(v) { var n = parseFloat(String(v == null ? '' : v).replace(/[^\d.\-]/g, '')); return isNaN(n) ? null : Math.max(0, Math.min(100, Math.round(n))); }
+  function bName(b) { return (b.name || '') + (b.label ? ' ' + b.label : ''); }
+  function call(since) {
+    return fetch(SB.url + '/rest/v1/rpc/pour_changes', { method: 'POST', headers: { apikey: SB.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ since: since }), cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('현장관리 응답 ' + r.status); return r.json(); });
+  }
+  async function pull() {
+    var r = await call(cache.seq || 0);
+    if (r.epoch && cache.epoch && r.epoch !== cache.epoch) { cache = { seq: 0, sites: {} }; r = await call(0); }
+    if (r.epoch) cache.epoch = r.epoch;
+    (r.changes || []).forEach(function (ch) {
+      if (ch.col !== 'sites') return;
+      if (ch.deleted || !ch.data) { delete cache.sites[ch.id]; return; }
+      var d = ch.data; cache.sites[ch.id] = { name: d.name || '', label: d.label || '', progress: d.progress, progressAt: d.progressAt || '', stage: d.stage || '' };
+    });
+    if (r.seq != null) cache.seq = r.seq;
+    cache.at = new Date().toISOString(); keep();
+  }
+  /* 자동 매칭 색인: 정규화 이름 → [보드 현장 id] */
+  function index() {
+    var full = {}, base = {};
+    Object.keys(cache.sites).forEach(function (id) { var b = cache.sites[id]; (full[norm(bName(b))] = full[norm(bName(b))] || []).push(id); (base[norm(b.name)] = base[norm(b.name)] || []).push(id); });
+    return { full: full, base: base };
+  }
+  /* 대금관리 현장 → 보드 현장 id ('' = 미연결, '-' = 연동 안 함) */
+  function linkOf(s, ix) {
+    if (!s) return '';
+    if (s.pbId === '-') return '-';
+    if (s.pbId) return cache.sites[s.pbId] ? s.pbId : '';
+    ix = ix || index(); var k = norm(s.name); if (!k) return '';
+    var a = ix.full[k]; if (a && a.length === 1) return a[0];
+    var b = ix.base[k]; if (b && b.length === 1) return b[0];
+    return '';
+  }
+  /* 받은 공정률을 data.sites 에 반영. 바뀐 현장 수 반환 */
+  function applyLocal() {
+    if (!ready()) return 0; var ix = index(), n = 0;
+    data.sites.forEach(function (s) {
+      var id = linkOf(s, ix); if (!id || id === '-') return; var b = cache.sites[id], p = num(b.progress);
+      if (p == null) return;
+      if ((Number(s.progress) || 0) !== p || (s.progressAt || '') !== (b.progressAt || '') || s.progressSrc !== '현장관리') {
+        s.progress = p; s.progressAt = b.progressAt || ''; s.progressSrc = '현장관리'; n++;
+      }
+    });
+    return n;
+  }
+  async function sync(quiet) {
+    if (busy || !ready()) return; busy = true;
+    try {
+      await pull(); err = '';
+      var n = applyLocal();
+      if (n) { if (isAdmin() && typeof saveData === 'function') saveData(); if (typeof renderAll === 'function') renderAll(); }
+      if (!quiet && typeof toast === 'function') toast(n ? '현장관리 공정률 ' + n + '곳 반영' : '현장관리 공정률 — 바뀐 현장 없음');
+    } catch (e) { err = String(e && e.message || e); console.warn('현장관리 연동 실패', e); if (!quiet && typeof toast === 'function') toast('⚠️ 현장관리 연동 실패: ' + err); }
+    finally { busy = false; refreshModal(); }
+  }
+  function linked(s) { var id = linkOf(s); return !!id && id !== '-'; }
+  function fmtD(d) { return /^\d{4}-\d{2}-\d{2}/.test(d || '') ? d.slice(5, 7) + '.' + d.slice(8, 10) : ''; }
+  /* 현장 상세의 공정률 칸 (연결된 현장: 읽기 전용) */
+  function cell(s) {
+    return '<div style="display:flex; align-items:center; gap:4px;"><span style="font-weight:700; font-size:14px;">' + (Number(s.progress) || 0) + '</span><span style="font-weight:700; color:var(--accent); font-size:12px;">%</span></div>'
+      + '<div style="font-size:10px; color:var(--text-light); margin-top:2px;" title="현장관리 대시보드에서 입력한 값입니다. 고치려면 현장관리 대시보드에서 수정하세요.">현장관리 연동' + (fmtD(s.progressAt) ? ' · ' + fmtD(s.progressAt) + ' 입력' : '') + '</div>';
+  }
+  function note(s) {
+    var id = linkOf(s), t = id === '-' ? '연동 안 함 · 직접 입력' : '현장관리 미연결 · 직접 입력';
+    return '<div style="font-size:10px; color:var(--text-light); margin-top:2px;">' + t + (isAdmin() ? ' · <a href="javascript:void 0" onclick="PB.openLink()">연결</a>' : '') + '</div>';
+  }
+  function counts() { if (!ready()) return { on: 0, off: 0 }; var ix = index(), on = 0, off = 0; data.sites.forEach(function (s) { var id = linkOf(s, ix); if (id === '-') return; if (id) on++; else off++; }); return { on: on, off: off }; }
+  function badge() {
+    if (!isAdmin()) return ''; var c = counts();
+    return '<button type="button" onclick="PB.openLink()" style="font-size:11px; padding:4px 8px; border:1px solid var(--border); border-radius:5px; background:#eef1f6; cursor:pointer;">🔗 현장관리 공정률 연동 · 연결 ' + c.on + ' / 미연결 ' + c.off + '</button>';
+  }
+  /* ── 수동 연결 창 ── */
+  function modalHtml() {
+    var ix = index(), boards = Object.keys(cache.sites).map(function (id) { return { id: id, n: bName(cache.sites[id]), p: num(cache.sites[id].progress) }; }).sort(function (a, b) { return a.n.localeCompare(b.n); });
+    var used = {}; data.sites.forEach(function (s) { var id = linkOf(s, ix); if (id && id !== '-') used[id] = 1; });
+    var rows = data.sites.slice().sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); }).map(function (s) {
+      var id = linkOf(s, ix), how = s.pbId && s.pbId !== '-' ? '수동' : (id && id !== '-' ? '자동' : '');
+      var sel = '<select onchange="PB.setLink(\'' + h(s.id) + '\', this.value)" style="width:100%; font-size:11px; padding:3px;">'
+        + '<option value=""' + (!id ? ' selected' : '') + '>— 미연결 (이름으로 자동 찾기) —</option>'
+        + '<option value="-"' + (id === '-' ? ' selected' : '') + '>연동 안 함 (직접 입력)</option>'
+        + boards.map(function (b) { return '<option value="' + h(b.id) + '"' + (b.id === id ? ' selected' : '') + '>' + h(b.n) + (b.p != null ? ' · ' + b.p + '%' : '') + (used[b.id] && b.id !== id ? ' (다른 현장에 연결됨)' : '') + '</option>'; }).join('') + '</select>';
+      return '<tr' + (!id ? ' style="background:#fff7ed;"' : '') + '><td style="padding:4px 6px;">' + h(s.name) + '</td><td style="padding:4px 6px; text-align:right;">' + (Number(s.progress) || 0) + '%</td><td style="padding:4px 6px;">' + sel + '</td><td style="padding:4px 6px; font-size:10px; color:var(--text-light);">' + how + '</td></tr>';
+    }).join('');
+    var c = counts();
+    return '<div class="modal-content" style="max-width:860px;"><div class="modal-header"><h3>현장관리 공정률 연동</h3><button class="close-btn" onclick="PB.closeLink()">×</button></div><div class="modal-body">'
+      + '<p style="font-size:12px; margin:0 0 8px;">현장관리 대시보드에 입력한 공정률을 받아 이 사이트에 자동 반영합니다(3분마다·창으로 돌아올 때). 연결된 현장은 여기서 공정률을 고칠 수 없고, 현장관리 대시보드에서 고치면 됩니다.</p>'
+      + '<p style="font-size:12px; margin:0 0 8px;">연결 <b>' + c.on + '</b>곳 · 미연결 <b>' + c.off + '</b>곳 · 현장관리 현장 ' + Object.keys(cache.sites).length + '곳 · 마지막 받기 ' + (cache.at ? new Date(cache.at).toLocaleString('ko-KR') : '-') + (err ? ' · <span style="color:#b42318;">오류: ' + h(err) + '</span>' : '')
+      + ' <button type="button" class="btn btn-outline btn-sm" onclick="PB.sync()">지금 받기</button></p>'
+      + '<p style="font-size:11px; color:var(--text-light); margin:0 0 8px;">이름이 달라 자동으로 못 찾은 현장(주황 줄)만 골라 주세요. 현장관리에 없는 현장은 \'연동 안 함\'으로 두면 직접 입력할 수 있습니다.</p>'
+      + '<div style="max-height:60vh; overflow:auto;"><table style="width:100%; border-collapse:collapse; font-size:12px;"><thead><tr style="background:#f1f5f9;"><th style="padding:4px 6px; text-align:left;">대금관리 현장</th><th style="padding:4px 6px;">공정률</th><th style="padding:4px 6px; text-align:left;">현장관리 현장</th><th style="padding:4px 6px;">방식</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      + '</div></div>';
+  }
+  function openLink() {
+    if (!isAdmin() || !ready()) return; var m = document.getElementById('pbModal');
+    if (!m) { m = document.createElement('div'); m.id = 'pbModal'; m.className = 'modal'; m.onclick = function (e) { if (e.target === m) closeLink(); }; document.body.appendChild(m); }
+    m.innerHTML = modalHtml(); m.classList.add('active');
+    if (!cache.at) sync(true);
+  }
+  function closeLink() { var m = document.getElementById('pbModal'); if (m) m.classList.remove('active'); if (typeof renderAll === 'function') renderAll(); }
+  function refreshModal() { var m = document.getElementById('pbModal'); if (m && m.classList.contains('active') && ready()) m.innerHTML = modalHtml(); }
+  function setLink(siteId, v) {
+    if (!isAdmin()) return; var s = data.sites.find(function (x) { return x.id === siteId; }); if (!s) return;
+    if (v) s.pbId = v; else delete s.pbId;
+    if (v === '-' || !linked(s)) { if (s.progressSrc === '현장관리') delete s.progressSrc; }
+    applyLocal(); saveData(); refreshModal();
+  }
+  function start() {
+    if (timer) return;
+    var go = function () { if (ready()) { sync(true); return true; } return false; };
+    var w = setInterval(function () { if (go()) clearInterval(w); }, 2000);
+    timer = setInterval(function () { sync(true); }, EVERY);
+    window.addEventListener('focus', function () { sync(true); });
+  }
+  return { sync: function () { return sync(false); }, applyLocal: applyLocal, linked: linked, cell: cell, note: note, badge: badge, openLink: openLink, closeLink: closeLink, setLink: setLink, start: start };
+})();
+/* Firebase 에서 원격 데이터를 다시 받으면(옛 공정률) 받은 직후 연동 값을 다시 얹음 */
+(function () {
+  if (typeof applyRemoteData === 'function') {
+    var _ard = applyRemoteData;
+    applyRemoteData = async function (val) { var r = await _ard(val); try { if (PB.applyLocal() && typeof renderAll === 'function') renderAll(); } catch (e) {} return r; };
+  }
+  PB.start();
+})();
+</script>
 </body>
 </html>
