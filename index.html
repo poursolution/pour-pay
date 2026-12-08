@@ -4331,7 +4331,7 @@ function updatePayField(siteId, cat, pt, field, value) {
 function updateProgress(siteId, value) {
     const site = data.sites.find(s => s.id === siteId);
     if (!site) return;
-    if (window.PB && PB.linked(site)) { toast('현장관리 대시보드와 연동된 현장입니다 — 공정률은 현장관리에서 고쳐 주세요'); renderAll(); return; }
+    if (window.PB && PB.linked(site)) { toast(site.progressSrc === '준공일' ? '준공일이 입력된 현장은 공정률 100%로 고정됩니다' : '현장관리 대시보드와 연동된 현장입니다 — 공정률은 현장관리에서 고쳐 주세요'); renderAll(); return; }
     site.progress = parseInt(value) || 0;
     saveData(); // 백그라운드 저장
     toast('공정률 저장');
@@ -10400,7 +10400,7 @@ var LN = (function () {
    · 저장(Firebase)은 관리자 로그인 화면에서만 함. 다른 화면은 화면에만 반영. */
 var PB = (function () {
   var SB = { url: 'https://qwxmkxweyuydtznkdrua.supabase.co', key: 'sb_publishable_vF8mJRtC41z__iPqZyvxlA_6C2vUNNt' };
-  var KEY = 'pp.pb.cache.v2', EVERY = 3 * 60 * 1000;
+  var KEY = 'pp.pb.cache.v3', EVERY = 3 * 60 * 1000;
   var cache = load(), busy = false, err = '', timer = null;
   function load() { try { var c = JSON.parse(localStorage.getItem(KEY) || 'null'); if (c && c.sites) return c; } catch (e) {} return { seq: 0, sites: {} }; }
   function keep() { try { localStorage.setItem(KEY, JSON.stringify(cache)); } catch (e) {} }
@@ -10409,6 +10409,30 @@ var PB = (function () {
   function isAdmin() { return typeof currentUser !== 'undefined' && currentUser && currentUser.role === 'admin'; }
   function ready() { return typeof dataLoaded !== 'undefined' && dataLoaded && typeof data !== 'undefined' && data && Array.isArray(data.sites); }
   function num(v) { var n = parseFloat(String(v == null ? '' : v).replace(/[^\d.\-]/g, '')); return isNaN(n) ? null : Math.max(0, Math.min(100, Math.round(n))); }
+  /* 2026-12-08: 현장관리 '현장보고표'의 공정률 칸과 같은 값을 씀 (현장관리 코드와 같은 순서)
+     ① 공정률 칸에 직접 쓴 글(sheetC7) — 숫자면 그 값, 글(예: '옥상_11/26(준공)')이면 숫자가 없으므로 반영 안 함
+     ② 비어 있으면 계산값: 현장 정보 공정률(%) → 없으면 동×공정 사진표 완료 칸 비율 → 둘 다 없으면 '기록 없음'(반영 안 함) */
+  var GJK = ['shingle', 'slab', 'metal', 'pvc'];
+  var PROC = { shingle: ['01 자재입고','02 작업전','03 후레싱보강작업','03-1 곡각지점 보강작업','04 코트재(하도) 도포 및 시트부착','05 1차함침(방수콘크리트함침)','06 2차함침(약물함침)_중도1차','07 중도작업_중도2차','08 상도작업','08-1 옥탑 작업','09 작업완료','10 배수로'],
+    slab: ['01 자재입고','02 작업전','03 바탕정리작업','04 모체강화함침 및 시트부착','05 시트이음부 및 곡각지점보강','06 중도작업','07 상도작업','08 작업완료','09 옥탑'],
+    metal: ['01 자재입고','02 작업전','03 후레싱보강작업','04 표면강화함침&시트부착','05 중도1차(함침)','06 중도2차','07 상도작업','08 작업완료','09 배수로'],
+    pvc: ['01 자재입고','02 작업전','03 바탕정리','04 부직포 전개','05 PVC시트 전개 및 융착','06 PVC시트 고정','07 특수부위·후레싱 마감','08 POUR복합시트 작업','09 에어벤트 설치','10 작업완료'] };
+  function bnum(v) { var n = parseFloat(String(v == null ? '' : v).replace(/,/g, '')); return isNaN(n) ? 0 : n; }
+  function kday(at) { if (!at) return ''; var t = new Date(at); if (isNaN(t)) return String(at).slice(0, 10); return new Date(t.getTime() + 9 * 3600000).toISOString().slice(0, 10); }
+  function matrixPct(d) {
+    var areas = d.areas || {}, gj = GJK.filter(function (k) { return bnum(areas[k]) > 0; }), drain = bnum(areas.drain) > 0;
+    var t = [d.scope || '', ((d.plan || {}).bom || {}).scope || ''].join(' ');
+    var oktop = (d.qtyShare && (d.qtyShare.cols || []).some(function (c) { return /옥탑/.test(c); })) || (/옥탑/.test(t) && !/옥탑\s*(?:은|는)?\s*제외|제외[^,_]*옥탑/.test(t));
+    var ds = String(d.dongs || '').split(/[,\s/]+/).map(function (x) { return x.trim(); }).filter(Boolean), m = d.matrix || {}, cells = 0, done = 0;
+    gj.forEach(function (k) { PROC[k].filter(function (p) { return (drain || !/배수로/.test(p)) && (oktop || !/옥탑 작업/.test(p)); }).forEach(function (p) { ds.forEach(function (dn) { var v = m[k + '|' + dn + '|' + p] || 0; if (v !== 3) cells++; if (v === 1 || v === 2) done++; }); }); });
+    return cells ? Math.round(done / cells * 100) : null;
+  }
+  function reportPct(d) {
+    if (d.sheetC7 != null && String(d.sheetC7).trim() !== '') { var c7 = sheetPct(d.sheetC7); return { v: c7, at: c7 != null ? sheetAt(d) : '', src: '현장보고표(직접 쓴 값)' }; }
+    if (d.progress != null && d.progress !== '') return { v: d.progress, at: d.progressAt || '', src: '현장보고표(공정률)' };
+    var mp = matrixPct(d); if (mp != null) return { v: mp, at: kday(d.updatedAt), src: '현장보고표(사진표 계산)' };
+    return { v: null, at: '', src: '' };
+  }
   function sheetPct(v) { var m = /^\s*(\d{1,3}(?:\.\d+)?)\s*%?\s*$/.exec(String(v == null ? '' : v)); return m ? Math.max(0, Math.min(100, Math.round(parseFloat(m[1])))) : null; }
   /* 현장표 공정률 칸을 마지막으로 고친 날: 이력('현장표 공정률 칸: a → b')의 마지막 기록, 없으면 현장 수정일 */
   function sheetAt(d) { var h = Array.isArray(d.history) ? d.history : [], at = '';
@@ -10427,14 +10451,16 @@ var PB = (function () {
     (r.changes || []).forEach(function (ch) {
       if (ch.col !== 'sites') return;
       if (ch.deleted || !ch.data) { delete cache.sites[ch.id]; return; }
-      var d = ch.data, c7 = sheetPct(d.sheetC7);
-      /* 2026-12-08: 현장표의 공정률 칸(sheetC7)을 우선 사용. 숫자가 아니면(예: '옥상_11/26(준공)') 현장 정보의 공정률(%)로 대체 */
-      cache.sites[ch.id] = { name: d.name || '', label: d.label || '', progress: c7 != null ? c7 : d.progress, progressAt: c7 != null ? sheetAt(d) : (d.progressAt || ''), src: c7 != null ? '현장표' : '공정률(%)', stage: d.stage || '' };
+      var d = ch.data, rp = reportPct(d);
+      cache.sites[ch.id] = { name: d.name || '', label: d.label || '', progress: rp.v, progressAt: rp.at, src: rp.src, stage: d.stage || '' };
     });
     if (r.seq != null) cache.seq = r.seq;
     cache.at = new Date().toISOString(); keep();
   }
   /* 자동 매칭 색인: 정규화 이름 → [보드 현장 id] */
+  /* 2026-12-08: 준공일이 들어간 현장(오늘 이전·당일)은 공정률 100% — 현장관리 값보다 우선 */
+  function today() { return new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10); }
+  function isDone(s) { return !!s && /^\d{4}-\d{2}-\d{2}$/.test(s.endDate || '') && s.endDate <= today(); }
   function raw(x) { return String(x || '').replace(/\s+/g, ''); }
   /* 이름만으로 찾은 후보(보드 현장 id 하나 또는 '') */
   function nameMatch(s, ix) {
@@ -10474,6 +10500,7 @@ var PB = (function () {
   function applyLocal() {
     if (!ready()) return 0; var ix = index(), n = 0;
     data.sites.forEach(function (s) {
+      if (isDone(s)) { if ((Number(s.progress) || 0) !== 100 || s.progressSrc !== '준공일') { s.progress = 100; s.progressAt = s.endDate; s.progressSrc = '준공일'; n++; } return; }
       var id = linkOf(s, ix); if (!id || id === '-') return; var b = cache.sites[id], p = num(b.progress);
       if (p == null) return;
       if ((Number(s.progress) || 0) !== p || (s.progressAt || '') !== (b.progressAt || '') || s.progressSrc !== '현장관리') {
@@ -10492,12 +10519,12 @@ var PB = (function () {
     } catch (e) { err = String(e && e.message || e); console.warn('현장관리 연동 실패', e); if (!quiet && typeof toast === 'function') toast('⚠️ 현장관리 연동 실패: ' + err); }
     finally { busy = false; refreshModal(); }
   }
-  function linked(s) { var id = linkOf(s); return !!id && id !== '-'; }
+  function linked(s) { if (isDone(s)) return true; var id = linkOf(s); return !!id && id !== '-'; }
   function fmtD(d) { return /^\d{4}-\d{2}-\d{2}/.test(d || '') ? d.slice(5, 7) + '.' + d.slice(8, 10) : ''; }
   /* 현장 상세의 공정률 칸 (연결된 현장: 읽기 전용) */
   function cell(s) {
     return '<div style="display:flex; align-items:center; gap:4px;"><span style="font-weight:700; font-size:14px;">' + (Number(s.progress) || 0) + '</span><span style="font-weight:700; color:var(--accent); font-size:12px;">%</span></div>'
-      + '<div style="font-size:10px; color:var(--text-light); margin-top:2px;" title="현장관리 대시보드에서 입력한 값입니다. 고치려면 현장관리 대시보드에서 수정하세요.">현장관리 현장표 연동' + (fmtD(s.progressAt) ? ' · ' + fmtD(s.progressAt) + ' 입력' : '') + '</div>';
+      + '<div style="font-size:10px; color:var(--text-light); margin-top:2px;" title="' + (isDone(s) ? '준공일이 입력된 현장은 공정률 100%로 고정됩니다.' : '현장관리 대시보드에서 입력한 값입니다. 고치려면 현장관리 대시보드에서 수정하세요.') + '">' + (isDone(s) ? '준공 · 준공일 ' + fmtD(s.endDate) + ' 기준' : '현장관리 현장보고표 연동' + (fmtD(s.progressAt) ? ' · ' + fmtD(s.progressAt) + ' 입력' : '')) + '</div>';
   }
   function note(s) {
     var id = linkOf(s), t = id === '-' ? '연동 안 함 · 직접 입력' : '현장관리 미연결 · 직접 입력';
@@ -10557,6 +10584,13 @@ var PB = (function () {
   if (typeof applyRemoteData === 'function') {
     var _ard = applyRemoteData;
     applyRemoteData = async function (val) { var r = await _ard(val); try { if (PB.applyLocal() && typeof renderAll === 'function') renderAll(); } catch (e) {} return r; };
+  }
+  if (typeof updateStatusDate === 'function') {
+    var _usd = updateStatusDate;
+    updateStatusDate = function (siteId, field, value) {
+      if (field === 'endDate') { try { var s = data.sites.find(function (x) { return x.id === siteId; }); if (s) { s.endDate = value; PB.applyLocal(); } } catch (e) {} }
+      return _usd(siteId, field, value);
+    };
   }
   PB.start();
 })();
