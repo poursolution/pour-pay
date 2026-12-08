@@ -8708,8 +8708,9 @@ var LN = (function () {
     startDate: '2026-11-01',             // 제도 시행일 (이전 집행 = 기존 건)
     perSiteLimit: 20000000,              // 현장당 한도
     annualBudget: 200000000,             // 연간 총 집행액
-    quarterBudget: 50000000,             // 분기 집행액
-    concurrentCap: 80000000,             // 동시 미상환 잔액 상한 (신규 건)
+    halfBudget: 100000000,               // 상반기 누적 상한 (미사용분 하반기 이월)
+    concurrentCap: 100000000,            // 동시 미상환 잔액 상한
+    rulesVer: 2,                         // 2026.12 운영기준 보고 (반기 누적·동시 잔액 1억)
     termDays: 90,                        // 대여기간
     overdueDays: 7,                      // 상환일 경과 후 연체 확정일수
     extendNoticeDays: 3,                 // 연장 신청 기한 (상환일 n일 전)
@@ -8732,6 +8733,7 @@ var LN = (function () {
   function diff(a, b) { return Math.round((toD(b) - toD(a)) / 864e5); } // b - a (일)
   function validDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')); }
   function fmtD(s) { return s ? String(s).replace(/-/g, '.') : '-'; }
+  function halfOf(s) { return s.slice(0, 4) + (+s.slice(5, 7) <= 6 ? '-H1' : '-H2'); }
   function quarterOf(s) { return s.slice(0, 4) + '-Q' + (Math.floor((+s.slice(5, 7) - 1) / 3) + 1); }
   function arr(v) { if (!v) return []; if (Array.isArray(v)) return v.filter(Boolean); return Object.keys(v).sort().map(function (k) { return v[k]; }).filter(Boolean); }
   function uid(p) { return p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
@@ -8833,12 +8835,12 @@ var LN = (function () {
     return { unpaid: lb.unpaid, total: lb.total, paid: lb.paid, ended: lb.ended, bal: bal, basis: basis, assigned: assigned, room: (lb.ended || !assigned) ? 0 : Math.max(0, lb.unpaid - bal) };
   }
   function budget(excludeId) {
-    var t = today(), y = t.slice(0, 4), q = quarterOf(t), b = { year: 0, quarter: 0, concurrent: 0, legacyBal: 0 };
+    var t = today(), y = t.slice(0, 4), b = { year: 0, h1: 0, h2: 0, concurrent: 0, legacyBal: 0 };
     list().forEach(function (l) {
       if (l.id === excludeId) return;
       // 2026-11-23: 시행 전 기존 건도 포함 (올해 전체)
       if ((l.loanDate || '').slice(0, 4) === y) b.year += l.amount;
-      if (l.loanDate && quarterOf(l.loanDate) === q) b.quarter += l.amount;
+      if ((l.loanDate || '').slice(0, 4) === y) { if (halfOf(l.loanDate) === y + '-H1') b.h1 += l.amount; else b.h2 += l.amount; }
       b.concurrent += l.balance;
     });
     return b;
@@ -8921,6 +8923,10 @@ var LN = (function () {
       var v = snap.val() || {};
       st.loans = v.loans || {}; st.queue = v.queue || {}; st.requests = v.requests || {}; st.notify = v.notify || {};
       st.settings = Object.assign({}, DEFAULTS, v.settings || {});
+      if ((st.settings.rulesVer || 1) < DEFAULTS.rulesVer) { // 이전 기준(분기·동시 8천만) 저장값은 새 기준으로 교체
+        st.settings.halfBudget = DEFAULTS.halfBudget; st.settings.annualBudget = DEFAULTS.annualBudget;
+        st.settings.concurrentCap = DEFAULTS.concurrentCap; st.settings.rulesVer = DEFAULTS.rulesVer; delete st.settings.quarterBudget;
+      }
       st.loaded = true; st.error = ''; render(); mgrInject(); updateReqAlarm();
     }, function (e) { st.listening = false; st.loaded = true; fail(e); });
   }
@@ -9058,7 +9064,7 @@ var LN = (function () {
     fillLists();
     var views = [['summary', '현황'], ['requests', '차용 신청'], ['todo', '알림·할 일'], ['ledger', '대여 원장'], ['people', '인별 집계'], ['queue', '대기 등록'], ['rules', '제도 기준']];
     var td = st.loaded ? todos() : { due: [] };
-    var h = '<div class="ln-head"><div><h2>현장운영자금 대여 관리</h2><p>「현장 운영자금 대여제도 도입방안」(수정 17차) 기준 · 시행일 ' + fmtD(S().startDate) + '</p></div>'
+    var h = '<div class="ln-head"><div><h2>현장운영자금 대여 관리</h2><p>「현장운영자금 대여제도 운영기준」(2026.12 보고) 기준 · 시행일 ' + fmtD(S().startDate) + '</p></div>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
       + '<label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" ' + (st.mask ? 'checked' : '') + ' onchange="LN.toggleMask(this.checked)"> 이름 가리기(A~H)</label>'
       + '<button class="btn btn-primary btn-sm" onclick="LN.openForm()">+ 대여 등록</button></div></div>'
@@ -9168,8 +9174,10 @@ var LN = (function () {
       + mini('1인 최대', m.maxPerson ? man(m.maxPerson.amt) : '-', '<b>한 사람에게 빌려준 합계 중 최대</b>' + (m.maxPerson ? '<br>' + nm(m.maxPerson.name) + ' ' + m.maxPerson.cnt + '건' : ''))
       + '</div></div>'
       + '<div class="card"><div class="card-header"><span class="card-title">예산 사용</span><span class="ln-note">' + today().slice(0, 4) + '년 전체 차용 건 기준</span></div>'
-      + bmini('올해', b.year, S().annualBudget) + bmini('이번 분기', b.quarter, S().quarterBudget) + bmini('동시 잔액', b.concurrent, S().concurrentCap)
-      + '<div class="ln-note" style="margin-top:6px;">' + today().slice(0, 4) + '년 1월 1일 이후 빌려준 건을 모두 포함합니다.</div></div></div>';
+      + bmini('올해', b.year, S().annualBudget)
+      + (halfOf(today()).slice(-2) === 'H1' ? bmini('상반기 누적', b.h1, S().halfBudget) : bmini('하반기 (이월 포함)', b.h2, Math.max(0, S().annualBudget - b.h1)))
+      + bmini('동시 잔액', b.concurrent, S().concurrentCap)
+      + '<div class="ln-note" style="margin-top:6px;">' + today().slice(0, 4) + '년 1월 1일 이후 빌려준 건을 모두 포함합니다. 반기 누적 상한 — 상반기 ' + man(S().halfBudget) + ' / 연간 ' + man(S().annualBudget) + ' (상반기 미사용분은 하반기로 이월' + (halfOf(today()).slice(-2) === 'H2' ? ', 올해 상반기 사용 ' + man(b.h1) : '') + ')</div></div></div>';
     h += legend();
     return h;
   }
@@ -9263,21 +9271,21 @@ var LN = (function () {
 
   function qList() { return Object.keys(st.queue).map(function (k) { return st.queue[k]; }).filter(Boolean); }
   function vQueue() {
-    var t = today(), q = quarterOf(t), used = {};
-    list().forEach(function (l) { if (l.loanDate && quarterOf(l.loanDate) === q) used[l.borrower] = 1; });
+    var t = today(), hf = halfOf(t), used = {};
+    list().forEach(function (l) { if (l.loanDate && halfOf(l.loanDate) === hf) used[l.borrower] = 1; });
     var wait = qList().filter(function (x) { return x.status === '대기'; }).sort(function (a, b) {
       var pa = used[a.borrower] ? 1 : 0, pb = used[b.borrower] ? 1 : 0;
       return pa - pb || (a.date || '').localeCompare(b.date || '');
     });
     var past = qList().filter(function (x) { return x.status !== '대기'; }).sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); }).slice(0, 20);
     var b = budget();
-    var h = '<div class="card"><div class="card-header"><span class="card-title">대기 등록 (Ⅲ.3)</span><button class="btn btn-outline btn-sm" onclick="LN.openQueue()">+ 대기 접수</button></div>'
-      + '<div class="ln-note" style="margin-bottom:8px;">분기 예산 또는 동시 미상환 상한 도달로 집행할 수 없는 신청은 거절하지 않고 대기로 접수합니다. 순서는 <b>당해 분기 미이용자 우선 → 접수순</b>입니다.<br>'
-      + '현재 여력 — 분기 ' + won(Math.max(0, S().quarterBudget - b.quarter)) + ' · 동시 잔액 ' + won(Math.max(0, S().concurrentCap - b.concurrent)) + '</div>';
+    var h = '<div class="card"><div class="card-header"><span class="card-title">대기 등록</span><button class="btn btn-outline btn-sm" onclick="LN.openQueue()">+ 대기 접수</button></div>'
+      + '<div class="ln-note" style="margin-bottom:8px;">반기 누적 상한(연간 포함) 또는 동시 미상환 상한 도달로 집행할 수 없는 신청은 거절하지 않고 대기로 접수합니다. 순서는 <b>반기 미이용자 우선 → 접수순</b>입니다.<br>'
+      + '현재 여력 — ' + (hf.slice(-2) === 'H1' ? '상반기 ' + won(Math.max(0, Math.min(S().halfBudget - b.h1, S().annualBudget - b.year))) : '하반기(이월 포함) ' + won(Math.max(0, S().annualBudget - b.year))) + ' · 동시 잔액 ' + won(Math.max(0, S().concurrentCap - b.concurrent)) + '</div>';
     if (!wait.length) h += '<div class="ln-empty" style="padding:14px;">대기 중인 신청이 없습니다.</div>';
     else h += '<div class="ln-tablewrap"><table class="ln-t"><thead><tr><th>순번</th><th>접수일</th><th>신청자</th><th>상환재원 현장</th><th class="n">신청금액</th><th>구분</th><th></th></tr></thead><tbody>'
       + wait.map(function (x, i) {
-        return '<tr><td>' + (i + 1) + '</td><td>' + fmtD(x.date) + '</td><td>' + nm(x.borrower) + '</td><td>' + esc(x.sourceSite || '') + '</td><td class="n">' + won(x.amount) + '</td><td>' + (used[x.borrower] ? '<span class="ln-note">분기 이용자</span>' : '<span class="badge badge-success">분기 미이용 우선</span>') + '</td>'
+        return '<tr><td>' + (i + 1) + '</td><td>' + fmtD(x.date) + '</td><td>' + nm(x.borrower) + '</td><td>' + esc(x.sourceSite || '') + '</td><td class="n">' + won(x.amount) + '</td><td>' + (used[x.borrower] ? '<span class="ln-note">반기 이용자</span>' : '<span class="badge badge-success">반기 미이용 우선</span>') + '</td>'
           + '<td style="white-space:nowrap;"><button class="btn btn-primary btn-sm" onclick="LN.assignQueue(\'' + esc(x.id) + '\')">배정 → 대여 등록</button> <button class="btn btn-outline btn-sm" onclick="LN.cancelQueue(\'' + esc(x.id) + '\')">취소</button></td></tr>';
       }).join('') + '</tbody></table></div>';
     h += '</div>';
@@ -9290,25 +9298,27 @@ var LN = (function () {
     var s = S();
     return [
       ['목적·성격', '시공 현장의 중단 없는 운영에 필요한 자금 대여. 무이자 금전 대여이며 해당 현장의 기성금을 상환 재원으로 특정해 관리 (채권양도 등 법적 담보권은 설정하지 않음)'],
-      ['대상 현장', '(a) 계약 체결 및 착공 완료 (b) 상환 재원 현장의 미수 또는 잔여 기성 예정액 확인 가능 (c) 해당 시공사 기성 지급 지연 이력 없음 (d) 상환 재원 현장에 미상환 건이 있으면 합계가 한도 이내일 것 (e) 종료된 현장(노무비 잔금까지 입금 완료)은 제외'],
+      ['대상 현장', '(a) 계약 체결 및 착공 완료 (b) 상환 재원 현장의 미수 또는 잔여 기성 예정액 확인 가능 (c) 해당 시공사 기성 지급 지연 이력 없음 (d) 상환 재원 현장에 미상환 건이 있으면 합계가 한도 이내일 것 (e) 종료된 현장(노무비 잔금까지 입금 완료)은 제외 <b>(f) 상환 재원 기성금의 지급 공정률에 도달하지 않은 현장은 그 기성금을 상환 재원으로 차용 불가</b> (예: 공정률 60% 미만이면 중도금, 공정률 100% 미만이면 잔금을 상환 재원으로 차용 불가)'],
       ['대상자', '계약 현장 소장으로서 상환 재원 현장 한도에 여유가 있고 연체 중이 아닌 자. 개인 신용 심사 없음, 등급 차등 없음'],
       ['현장당 한도', '<b>상환 재원 현장에서 소장님 본인 담당 노무비 중 아직 입금받지 않은 금액(담당 노무비 미입금 잔액)</b> 이내. 동일 현장 복수 건 합계도 한도 이내. 상환분은 즉시 복원, 인당 총액·연간 횟수 제한 없음'],
-      ['상환일자', '차용일로부터 <b>' + s.termDays + '일</b>이 되는 날과 상환 재원 현장 기성금 수령 예정일 중 빠른 날. 상환일자에 전액 상환 (분할은 사전 협의 + 변경합의서)'],
-      ['예산 통제', '연간 <b>' + won(s.annualBudget) + '</b> / 분기 <b>' + won(s.quarterBudget) + '</b> / 동시 미상환 잔액 <b>' + won(s.concurrentCap) + '</b>. 상한 도달 시 신규 집행 정지, 대기 등록 (분기 미이용자 우선 → 접수순)'],
-      ['연장', '횟수 제한 없음. 단, 신청 시점에 상환 재원 현장의 미수·잔여 기성 예정액이 차용 잔액 이상일 때만 승인. 상환일 <b>' + s.extendNoticeDays + '일 전</b>까지 접수, 변경합의서 쌍방 전자서명으로만 효력. 연장은 대표이사 결재'],
+      ['상환일자', '차용일로부터 <b>' + s.termDays + '일</b>이 되는 날과 상환 재원 현장 기성금 수령 예정일 중 빠른 날. 상환일자에 전액 상환 (분할은 사전 협의 + 변경차용증서)'],
+      ['예산 통제', '반기 누적 상한: 상반기 <b>' + won(s.halfBudget) + '</b> / 연간 <b>' + won(s.annualBudget) + '</b> (상반기 미사용분은 하반기로 이월). 동시 미상환 잔액 <b>' + won(s.concurrentCap) + '</b>. 상한 도달 시 신규 집행 정지, 대기 등록 (반기 미이용자 우선 → 접수순)'],
+      ['연장', '신청 시점에 상환 재원 현장의 미수·잔여 기성 예정액이 차용 잔액 이상일 때만 승인. 상환일 <b>' + s.extendNoticeDays + '일 전</b>까지 접수, 변경합의서 쌍방 전자서명으로만 효력. 연장은 대표이사 결재'],
       ['결재', '한도 이내 신규 건: 수석매니저 전결 (집행 전 대표이사 사전 보고 — 보류 의견 시 집행 안 함). 한도 초과·연장: 대표이사 결재'],
-      ['대표 보고 항목', '현장명 · 시공사명 · 공사 진행 · 요청자 · 금액 · 용도 · 상환 재원 현장 · 회수 계획 · 입금 희망일'],
+      ['보고 항목', '현장명 · 시공사명 · 공사 진행 · 요청자 · 금액 · 용도 · 상환 재원 현장 · 회수 계획 · 입금 희망일'],
       ['이용자 의무', '① 기일 내 상환 ② 차용증서 전자서명 ③ 주소·연락처·계좌 변경 즉시 통지 ④ 자금 용도 신고 ⑤ 현장 이탈·계약 해지 시 즉시 상환 ⑥ 타 현장 이용 현황 신고'],
       ['불이행 시', '상환일 <b>' + s.overdueDays + '일</b> 경과 시 연체 확정. 연체 시 담당 전 현장 신규 신청 정지 + 미상환 금액은 기성금(노무비 대금)에서 공제'],
-      ['기존 건', '현 조건 유지. 연장 신청 시 기성 담보 요건 적용·개정 차용증서 재작성. 사전알람 소급 적용. 예산(연간·분기·동시 잔액)은 2026년 전체 차용 건을 포함해 계산'],
-      ['상환 계좌', esc(s.repayAccount)]
+      ['기존 건', '현 조건 유지. 연장 신청 시 기성 담보 요건 적용·개정 차용증서 재작성. 사전알람 소급 적용. 예산(반기 누적·연간·동시 잔액)은 2026년 전체 차용 건을 포함해 계산'],
+      ['이자', '무이자 원칙. 사적 용도 사용·기성 수령 후 미상환·허위 신청 적발로 확인되었을 시에는 차용일부터 실제 상환일까지 차용 원금에 연 <b>5%</b> 이자 적용 (1년 365일 일할 계산). 신청 팝업 사전 동의 + 금전차용증서 조항 반영, 노무비 지급 시 미상환 원금·이자 공제(상계)'],
+      ['상환 계좌', esc(s.repayAccount)],
+      ['시행 계획', '1단계 대상·한도·상환·연장·의무 기준 적용 / 2단계 관리대장 개편(자동 체크·알림·대기 순번). 시행일은 대표이사 승인 후 확정']
     ];
   }
   function vRules() {
     var rows = ruleRows();
     return '<div class="card"><div class="card-header"><span class="card-title">제도 운영 기준 요약</span><span style="display:flex;gap:6px;"><button class="btn btn-primary btn-sm" onclick="LN.printRules()">🖨 PDF로 저장</button><button class="btn btn-outline btn-sm" onclick="LN.openSettings()">⚙️ 기준값 변경</button></span></div>'
       + '<table class="ln-rule">' + rows.map(function (r) { return '<tr><th>' + r[0] + '</th><td>' + r[1] + '</td></tr>'; }).join('') + '</table>'
-      + '<div class="ln-note" style="margin-top:8px;">시행 일정 — 1단계 2026.11.01 대상·한도·상환·연장·의무 기준 시행 / 2단계 2026.12.01 관리대장 개편(자동 체크·알람·대기 순번)</div></div>';
+      + '</div>';
   }
 
   /* ── 모달 공통 ── */
@@ -9411,11 +9421,16 @@ var LN = (function () {
                        : ['ok', '현장당 한도 이내 — 한도 ' + won(limit) + ', 기존 잔액 ' + won(srcBal) + ', 가능 ' + won(room)]);
     if (srcOpen.length) out.push(['wa', '상환 재원 현장에 미상환 ' + srcOpen.length + '건 있음 — 합계가 한도 이내인지 위 계산에 포함됨 (요건 d)']);
     var b = budget(_editId), t = today(), overBudget = false;
-    var sameQ = f.loanDate && quarterOf(f.loanDate) === quarterOf(t), sameY = f.loanDate && f.loanDate.slice(0, 4) === t.slice(0, 4);
-    if (sameQ && b.quarter + f.amount > s.quarterBudget) { overBudget = true; out.push(['no', '분기 예산 초과 — 사용 ' + won(b.quarter) + ' + ' + won(f.amount) + ' > ' + won(s.quarterBudget)]); }
+    var sameY = f.loanDate && f.loanDate.slice(0, 4) === t.slice(0, 4), inH1 = sameY && halfOf(f.loanDate).slice(-2) === 'H1';
+    if (inH1 && b.h1 + f.amount > s.halfBudget) { overBudget = true; out.push(['no', '상반기 누적 상한 초과 — 사용 ' + won(b.h1) + ' + ' + won(f.amount) + ' > ' + won(s.halfBudget)]); }
     if (sameY && b.year + f.amount > s.annualBudget) { overBudget = true; out.push(['no', '연간 예산 초과 — 사용 ' + won(b.year) + ' + ' + won(f.amount) + ' > ' + won(s.annualBudget)]); }
     if (b.concurrent + f.amount > s.concurrentCap) { overBudget = true; out.push(['no', '동시 미상환 상한 초과 — 잔액 ' + won(b.concurrent) + ' + ' + won(f.amount) + ' > ' + won(s.concurrentCap)]); }
-    if (!overBudget) out.push(['ok', '예산 여력 있음 — 분기 ' + won(s.quarterBudget - b.quarter) + ' · 동시 잔액 ' + won(s.concurrentCap - b.concurrent)]);
+    if (!overBudget) out.push(['ok', '예산 여력 있음 — ' + (inH1 ? '상반기 ' + won(Math.min(s.halfBudget - b.h1, s.annualBudget - b.year)) : '연간(상반기 이월 포함) ' + won(s.annualBudget - b.year)) + ' · 동시 잔액 ' + won(s.concurrentCap - b.concurrent)]);
+    var ps = siteOf(f.sourceSite), pg = ps && ps.progress !== undefined && ps.progress !== '' ? +ps.progress : NaN;
+    if (f.sourceSite) out.push(isNaN(pg) ? ['wa', '상환 재원 현장 공정률 미확인 — 공정률 60% 미만이면 중도금, 100% 미만이면 잔금을 상환 재원으로 할 수 없음 (요건 f)']
+      : pg >= 100 ? ['ok', '상환 재원 현장 공정률 ' + pg + '% — 중도금·잔금 모두 상환 재원 가능 (요건 f)']
+      : pg >= 60 ? ['wa', '상환 재원 현장 공정률 ' + pg + '% — 중도금은 가능, 잔금은 상환 재원 불가 (요건 f)']
+      : ['no', '상환 재원 현장 공정률 ' + pg + '% — 중도금·잔금 모두 상환 재원 불가 (60% 미만, 요건 f)']);
     if (validDate(f.loanDate) && validDate(f.dueDate) && diff(f.loanDate, f.dueDate) > s.termDays) out.push(['wa', '상환일자가 대여일로부터 ' + s.termDays + '일을 넘습니다']);
     if (!f.contract) out.push(['wa', '금전차용증서 미징구 — 대여금은 차용증서가 유일한 회계 증빙']);
     return { list: out, overLimit: overLimit, overBudget: overBudget, blocked: blocked };
@@ -9624,20 +9639,20 @@ var LN = (function () {
   /* ── 기준값 설정 ── */
   function openSettings() {
     var s = S();
-    var b = '<div class="ln-alert">도입방안 수치가 바뀔 때만 변경하세요. 변경 내용은 모든 관리자 화면에 바로 반영됩니다.</div><div class="grid-2">'
+    var b = '<div class="ln-alert">운영기준 수치가 바뀔 때만 변경하세요. 변경 내용은 모든 관리자 화면에 바로 반영됩니다.</div><div class="grid-2">'
       + fg('제도 시행일', inp('lnSStart', s.startDate, 'type="date"'))
-      + fg('연간 총 집행액', inp('lnSYear', s.annualBudget.toLocaleString(), 'oninput="formatCurrency(this)"')) + fg('분기 집행액', inp('lnSQ', s.quarterBudget.toLocaleString(), 'oninput="formatCurrency(this)"'))
+      + fg('연간 총 집행액', inp('lnSYear', s.annualBudget.toLocaleString(), 'oninput="formatCurrency(this)"')) + fg('상반기 누적 상한', inp('lnSH', s.halfBudget.toLocaleString(), 'oninput="formatCurrency(this)"'))
       + fg('동시 미상환 잔액 상한', inp('lnSCap', s.concurrentCap.toLocaleString(), 'oninput="formatCurrency(this)"')) + fg('대여기간(일)', inp('lnSTerm', s.termDays, 'type="number"'))
       + fg('연체 확정(상환일 후 일수)', inp('lnSOver', s.overdueDays, 'type="number"')) + fg('연장 신청 기한(상환일 전 일수)', inp('lnSExt', s.extendNoticeDays, 'type="number"'))
       + '</div>' + fg('상환 계좌 (안내 문구에 들어감)', inp('lnSAcc', s.repayAccount));
-    modal('기준값 변경', b, '<button class="btn btn-outline" style="margin-right:auto" onclick="LN.resetSettings()">도입방안 기본값으로</button><button class="btn btn-outline" onclick="LN.closeModal()">취소</button><button class="btn btn-primary" onclick="LN.submitSettings()">저장</button>');
+    modal('기준값 변경', b, '<button class="btn btn-outline" style="margin-right:auto" onclick="LN.resetSettings()">운영기준 기본값으로</button><button class="btn btn-outline" onclick="LN.closeModal()">취소</button><button class="btn btn-primary" onclick="LN.submitSettings()">저장</button>');
   }
   function putSettings(o) { st.settings = Object.assign({}, DEFAULTS, o); render(); return ref('settings').set(clean(o)).then(function () { msg('기준값을 저장했습니다'); closeModal(); }).catch(fail); }
   function submitSettings() {
-    putSettings({ startDate: val('lnSStart') || DEFAULTS.startDate, perSiteLimit: S().perSiteLimit, annualBudget: num(val('lnSYear')), quarterBudget: num(val('lnSQ')),
+    putSettings({ startDate: val('lnSStart') || DEFAULTS.startDate, perSiteLimit: S().perSiteLimit, annualBudget: num(val('lnSYear')), halfBudget: num(val('lnSH')), rulesVer: DEFAULTS.rulesVer,
       concurrentCap: num(val('lnSCap')), termDays: num(val('lnSTerm')) || 90, overdueDays: num(val('lnSOver')) || 7, extendNoticeDays: num(val('lnSExt')) || 3, repayAccount: val('lnSAcc') });
   }
-  function resetSettings() { if (confirm('도입방안(수정 17차) 기본값으로 되돌릴까요?')) putSettings(Object.assign({}, DEFAULTS)); }
+  function resetSettings() { if (confirm('운영기준(2026.12 보고) 기본값으로 되돌릴까요?')) putSettings(Object.assign({}, DEFAULTS)); }
 
   /* ── 엑셀 ── */
   function exportXlsx() {
@@ -9771,7 +9786,7 @@ var LN = (function () {
       + 'table{width:100%;border-collapse:collapse}th{width:24%;text-align:left;vertical-align:top;background:#f3f1ee;padding:6px 9px;border:1px solid #d9d5cf;font-weight:700}'
       + 'td{padding:6px 9px;border:1px solid #d9d5cf;vertical-align:top}tr{page-break-inside:avoid}.foot{margin-top:12px;font-size:10.5px;color:#555}'
       + '</style></head><body><h1>현장 운영자금 대여제도 운영 기준</h1>'
-      + '<div class="sub">주식회사 넷폼 · 서비스운영본부 · 「현장 운영자금 대여제도 도입방안」(수정 17차) 기준 · 시행일 ' + fmtD(s.startDate) + ' · 출력일 ' + fmtD(today()) + '</div>'
+      + '<div class="sub">주식회사 넷폼 · 서비스운영본부 · 「현장운영자금 대여제도 운영기준」(2026.12 보고) 기준 · 시행일 ' + fmtD(s.startDate) + ' · 출력일 ' + fmtD(today()) + '</div>'
       + '<table>' + rows.map(function (r) { return '<tr><th>' + r[0] + '</th><td>' + r[1] + '</td></tr>'; }).join('') + '</table>'
       + '<div class="foot">시행 일정 — 1단계 2026.11.01 대상·한도·상환·연장·의무 기준 시행 / 2단계 2026.12.01 관리대장 개편(자동 체크·알림·대기 순번)</div>'
       + '</body></html>';
