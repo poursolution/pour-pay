@@ -8939,9 +8939,13 @@ var LN = (function () {
       btn.setAttribute('onclick', "mgrViewTab='myloan'; mgrSelectedSite=null; renderManagerView();");
       tabs.appendChild(btn);
     }
-    btn.innerHTML = '내차용' + badge;
+    /* 2026-12-08: 소장님 앱 '내차용'은 공개 전까지 준비중으로 표시. 공개할 때 MGR_LOAN_OPEN 을 true 로 바꾸면 됨 (관리자 화면 차용 탭은 그대로) */
+    var MGR_LOAN_OPEN = false;
+    btn.innerHTML = '내차용' + (MGR_LOAN_OPEN ? badge : '');
     btn.classList.toggle('active', cur === 'myloan');
-    if (cur === 'myloan') { var c = document.getElementById('mgrViewTabContent'); if (c) { var keep = grabReqForm(); c.innerHTML = vMine(mine); putReqForm(keep); } }
+    if (cur === 'myloan') { var c = document.getElementById('mgrViewTabContent'); if (c) {
+      if (!MGR_LOAN_OPEN) { c.innerHTML = '<div class="card" style="text-align:center;padding:40px 20px;"><div style="font-size:30px;margin-bottom:8px;">🛠️</div><div style="font-size:16px;font-weight:700;margin-bottom:6px;">준비중입니다</div><div style="font-size:13px;color:var(--text-light);line-height:1.6;">차용 신청·조회 기능은 준비가 끝나는 대로 열어 드릴게요.<br>차용 관련 문의는 대금관리 담당자에게 연락 부탁드립니다.</div></div>'; return; }
+      var keep = grabReqForm(); c.innerHTML = vMine(mine); putReqForm(keep); } }
   }
   function vMine(mine) {
     if (!st.loaded) return '<div class="card" style="text-align:center;padding:24px;color:var(--text-light);">불러오는 중…</div>';
